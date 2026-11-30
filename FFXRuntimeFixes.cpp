@@ -138,6 +138,118 @@ bool installBattleCueGuard(const Image& image)
                         displacement, PAGE_EXECUTE_READWRITE);
 }
 
+bool installJump(const Image& image, DWORD rva, const BYTE* expected, size_t size, uintptr_t target)
+{
+    if (size < 5 || size > 8 || image.nt->OptionalHeader.SizeOfImage < rva + size) return false;
+    BYTE* site = image.base + rva;
+    if (std::memcmp(site, expected, size) != 0) return false;
+    DWORD originalProtection = 0;
+    if (!VirtualProtect(site, size, PAGE_EXECUTE_READWRITE, &originalProtection)) return false;
+    BYTE replacement[8];
+    std::memset(replacement, 0x90, sizeof replacement);
+    replacement[0] = 0xE9;
+    const auto delta = static_cast<DWORD>(target - reinterpret_cast<uintptr_t>(site + 5));
+    std::memcpy(replacement + 1, &delta, sizeof delta);
+    std::memcpy(site, replacement, size);
+    FlushInstructionCache(GetCurrentProcess(), site, size);
+    DWORD ignored = 0;
+    VirtualProtect(site, size, originalProtection, &ignored);
+    return true;
+}
+
+BYTE* poolScan = nullptr;
+BYTE* poolEmpty = nullptr;
+BYTE* drawGroups = nullptr;
+BYTE* noGroups = nullptr;
+BYTE* lightSetter = nullptr;
+BYTE* lightTable = nullptr;
+BYTE* lightCount = nullptr;
+
+__declspec(naked) void poolLinkGuard()
+{
+    __asm {
+        test ecx, ecx
+        jz empty
+        mov eax, [ecx + 4]
+        test eax, eax
+        jmp dword ptr [poolScan]
+    empty:
+        jmp dword ptr [poolEmpty]
+    }
+}
+
+__declspec(naked) void particleGroupGuard()
+{
+    __asm {
+        xor esi, esi
+        mov [ebp - 20h], esi
+        cmp dword ptr [edi + 3Ch], esi
+        je missing
+        jmp dword ptr [drawGroups]
+    missing:
+        jmp dword ptr [noGroups]
+    }
+}
+
+__declspec(naked) void battleLightGuard()
+{
+    __asm {
+        mov eax, dword ptr [lightTable]
+        cmp dword ptr [eax], 0
+        je skip
+        mov ecx, [esp + 4]
+        test ecx, ecx
+        js skip
+        mov eax, dword ptr [lightCount]
+        cmp ecx, [eax]
+        jge skip
+        push ebp
+        mov ebp, esp
+        push esi
+        mov esi, [ebp + 8]
+        jmp dword ptr [lightSetter]
+    skip:
+        ret
+    }
+}
+
+unsigned installBattleStateGuards(const Image& image)
+{
+    constexpr DWORD poolRva = 0x32C3F4, poolEmptyRva = 0x32C46F;
+    constexpr DWORD drawRva = 0x316C6C, noGroupsRva = 0x316D6D;
+    constexpr DWORD lightRva = 0x4319B0, lightTableRva = 0xF008CC, lightCountRva = 0xF008D0;
+    constexpr BYTE poolBytes[] = {0x8B, 0x41, 0x04, 0x85, 0xC0};
+    constexpr BYTE emptyBytes[] = {0x33, 0xC0, 0x5E, 0x5D, 0xC3};
+    constexpr BYTE drawBytes[] = {0x33, 0xF6, 0x89, 0x75, 0xE0};
+    constexpr BYTE drawContinue[] = {0x39, 0x77, 0x18, 0x0F, 0x8E, 0xF3, 0, 0, 0};
+    constexpr BYTE noGroupsBytes[] = {0x83, 0x3D};
+    constexpr BYTE lightBytes[] = {0x55, 0x8B, 0xEC, 0x56, 0x8B, 0x75, 0x08};
+    constexpr BYTE lightContinue[] = {0x3B, 0x35};
+    if (image.nt->OptionalHeader.SizeOfImage < lightCountRva + sizeof(DWORD)) return 0;
+    unsigned installed = 0;
+    if (std::memcmp(image.base + poolEmptyRva, emptyBytes, sizeof emptyBytes) == 0) {
+        poolScan = image.base + poolRva + sizeof(poolBytes);
+        poolEmpty = image.base + poolEmptyRva;
+        installed += installJump(image, poolRva, poolBytes, sizeof poolBytes,
+                                 reinterpret_cast<uintptr_t>(&poolLinkGuard));
+    }
+    if (std::memcmp(image.base + drawRva + sizeof(drawBytes), drawContinue, sizeof drawContinue) == 0 &&
+        std::memcmp(image.base + noGroupsRva, noGroupsBytes, sizeof noGroupsBytes) == 0) {
+        drawGroups = image.base + drawRva + sizeof(drawBytes);
+        noGroups = image.base + noGroupsRva;
+        installed += installJump(image, drawRva, drawBytes, sizeof drawBytes,
+                                 reinterpret_cast<uintptr_t>(&particleGroupGuard));
+    }
+    if (std::memcmp(image.base + lightRva + sizeof(lightBytes), lightContinue, sizeof lightContinue) == 0) {
+        lightSetter = image.base + lightRva + sizeof(lightBytes);
+        lightTable = image.base + lightTableRva;
+        lightCount = image.base + lightCountRva;
+        installed += installJump(image, lightRva, lightBytes, sizeof lightBytes,
+                                 reinterpret_cast<uintptr_t>(&battleLightGuard));
+    }
+    return installed;
+}
+
 volatile LONG movieVolume = 50;
 alignas(8) volatile LONG64 moviePcmScaleBits = 0;
 bool movieVolumeInstalled = false;
@@ -213,6 +325,7 @@ void __cdecl verifyCue(int id, int flags)
 }
 #else
 bool blackWindow = false, guardedCue = false;
+unsigned battleGuards = 0;
 #endif
 }
 
@@ -223,7 +336,9 @@ int wmain(int argc, wchar_t** argv)
     auto game = LoadLibraryExW(argv[1], nullptr, DONT_RESOLVE_DLL_REFERENCES);
     const auto image = x86Image(game);
     if (!image.base || !registerClassImport(image) || !installBattleCueGuard(image) ||
-        installBattleCueGuard(image) || !installMovieVolume(image) || installMovieVolume(image)) return 2;
+        installBattleCueGuard(image) || !installMovieVolume(image) || installMovieVolume(image) ||
+        installBattleStateGuards(image) != 3 || installBattleStateGuards(image) != 0) return 2;
+    battleLightGuard(); // The data-only executable has no live light table.
     FreeLibrary(game);
 
     const auto harness = x86Image(GetModuleHandleW(nullptr));
@@ -271,7 +386,7 @@ int wmain(int argc, wchar_t** argv)
         moviePcmScale() == 65534.0 && movieVolumeSetting(0) == 0 && moviePcmScale() == 0.0;
     DeleteFileW(runtimeIni);
     if (!volumePassed) return 11;
-    std::puts("FFX signatures, startup window, battle cues, and persistent FMV gain passed.");
+    std::puts("FFX signatures, startup window, battle safety guards, and persistent FMV gain passed.");
     return 0;
 }
 #else
@@ -279,13 +394,13 @@ struct ModuleVersion { int major, minor, patch; };
 
 extern "C" __declspec(dllexport) const char* FF10HgetName()
 {
-    if (blackWindow && guardedCue) return "FFX Runtime Fixes";
+    if (battleGuards || (blackWindow && guardedCue)) return "FFX Runtime Fixes";
     if (blackWindow) return "FFX Runtime Fixes (black startup)";
     if (guardedCue) return "FFX Runtime Fixes (battle sound guard)";
     return "FFX Runtime Fixes (inactive)";
 }
 
-extern "C" __declspec(dllexport) ModuleVersion FF10HgetVer() { return {0, 2, 0}; }
+extern "C" __declspec(dllexport) ModuleVersion FF10HgetVer() { return {0, 3, 0}; }
 
 extern "C" __declspec(dllexport) int __cdecl FFXGetSetFmvVolume(int value)
 {
@@ -307,6 +422,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID)
                                 reinterpret_cast<LPCWSTR>(&registerWindow), &pinned)) return TRUE;
         blackWindow = installBlackWindow(image);
         guardedCue = installBattleCueGuard(image);
+        battleGuards = installBattleStateGuards(image);
         constexpr wchar_t suffix[] = L"modules\\config\\FFXRuntimeFixes.ini";
         const size_t directoryLength = length - 7; // includes the backslash before FFX.exe
         if (directoryLength + std::size(suffix) <= MAX_PATH) {
