@@ -87,3 +87,15 @@ The add-on writes `ffx-gpu-texture-trace.csv`. With Python 3, compare the latest
 ```powershell
 python analyze-trace.py "path\to\FFX"
 ```
+
+## Optional Home screen shake reduction
+
+The recurring screen shake in Home runs about one-quarter as often. The patch extends the pause between repetitions in the two rooms that use this loop. Each shake keeps its original duration and intensity, and scene-specific shakes keep their timing.
+
+With Python 3 and [External File Loader](https://github.com/WanxTitanx/ffx-external-file-loader) installed, run the following from this repository. Use your game directory and a directory registered under `[Paths]` in `modules/config/ff10-file-loader.ini`.
+
+```powershell
+python patch-home-shake.py "path\to\FFX" "path\to\FFX\data\mods-combined"
+```
+
+The tool builds the overrides from your Steam installation's `FFX_Data.vbf` and checks the original scripts before patching. To uninstall, remove the generated `azit0300.ebp` and `azit0400.ebp` overrides from the mod directory.
