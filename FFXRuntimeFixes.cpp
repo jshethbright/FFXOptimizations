@@ -315,6 +315,179 @@ unsigned installSaveMenuWrap(const Image& image)
     return installed;
 }
 
+using NativeVoid = void(__cdecl*)();
+using NativeInt = int(__cdecl*)();
+using NativeSet = void(__cdecl*)(int);
+using SetUpCommands = void(__cdecl*)(int, int);
+using MenuText = const BYTE*(__cdecl*)(int);
+
+struct FieldCommand {
+    int id;
+    int16_t enabled;
+    int16_t submenu;
+};
+static_assert(sizeof(FieldCommand) == 8);
+
+constexpr int loadCommand = 0x1000;
+FieldCommand* commands = nullptr;
+int* commandCount = nullptr;
+const int* menuActive = nullptr;
+const int* paused = nullptr;
+const int* screenRequest = nullptr;
+const int* mapChanging = nullptr;
+const BYTE* battleState = nullptr;
+const int* saveUiMode = nullptr;
+const int* saveUiResult = nullptr;
+NativeVoid openSavePicker = nullptr, closeSavePicker = nullptr, clearMenuInput = nullptr;
+NativeVoid stockSaveTick = nullptr;
+NativeInt savePickerCanceled = nullptr, textLanguage = nullptr;
+NativeSet setSaveUiMode = nullptr;
+SetUpCommands setupCommands = nullptr;
+MenuText stockCommandLabel = nullptr, stockCommandHelp = nullptr;
+BYTE* afterCommandCompare = nullptr;
+BYTE* stockCommandSix = nullptr;
+bool fieldLoadInstalled = false;
+int fieldLoadRequest = 0;
+bool fieldLoadOpen = false;
+
+// The western UI font encodes letters as ASCII + 0x0F and spaces as 0x3A.
+constexpr BYTE loadCommandLabel[] = {0x5B, 0x7E, 0x70, 0x73, 0x3A, 0x56, 0x70, 0x7C, 0x74, 0};
+constexpr BYTE loadCommandHelp[] = {0x5B, 0x7E, 0x70, 0x73, 0x3A, 0x70, 0x3A, 0x82, 0x70, 0x85,
+                                    0x74, 0x73, 0x3A, 0x76, 0x70, 0x7C, 0x74, 0};
+
+void __cdecl setupFieldCommands(int transition, int page)
+{
+    setupCommands(transition, page);
+    if (fieldLoadInstalled && page == 1 && textLanguage() == 1 &&
+        *commandCount > 0 && *commandCount < 32) {
+        commands[*commandCount] = {loadCommand, 1, 0};
+        ++*commandCount;
+    }
+}
+
+const BYTE* __cdecl fieldCommandLabel(int id)
+{
+    return id == loadCommand ? loadCommandLabel : stockCommandLabel(id);
+}
+
+const BYTE* __cdecl fieldCommandHelp(int id)
+{
+    return id == loadCommand ? loadCommandHelp : stockCommandHelp(id);
+}
+
+// The native confirm handler has already played the select sound. State 0x23
+// closes the field menu through the same path as its Cancel button.
+__declspec(naked) void confirmFieldCommand()
+{
+    __asm {
+        add esp, 8
+        cmp eax, 1000h
+        je load_game
+        cmp eax, 6
+        je stock_six
+        jmp dword ptr [afterCommandCompare]
+    stock_six:
+        jmp dword ptr [stockCommandSix]
+    load_game:
+        mov dword ptr [fieldLoadRequest], 240
+        mov dword ptr [edi + 1Ch], 23h
+        pop esi
+        pop edi
+        pop ebx
+        mov esp, ebp
+        pop ebp
+        ret
+    }
+}
+
+void __cdecl tickFieldLoad()
+{
+    if (fieldLoadRequest > 0) {
+        --fieldLoadRequest;
+        if (*screenRequest != -1 || *mapChanging || *battleState || *saveUiMode) {
+            fieldLoadRequest = 0;
+        } else if (!*menuActive && !*paused) {
+            fieldLoadRequest = 0;
+            openSavePicker();
+            setSaveUiMode(2);
+            clearMenuInput();
+            fieldLoadOpen = true;
+            return;
+        }
+    }
+    if (fieldLoadOpen) {
+        if (*saveUiMode != 2) {
+            fieldLoadOpen = false;
+        } else if (*saveUiResult == 0 && savePickerCanceled()) {
+            // The stock title handler has its own cancellation path. Here the
+            // original field is still active, so release the modal and resume.
+            closeSavePicker();
+            setSaveUiMode(0);
+            clearMenuInput();
+            fieldLoadOpen = false;
+            return;
+        }
+    }
+    stockSaveTick();
+}
+
+bool installFieldLoad(const Image& image)
+{
+    constexpr DWORD confirmRva = 0x4E03E5;
+    constexpr BYTE confirm[] = {0x83,0xC4,0x08,0x83,0xF8,0x06,0x75,0x0A};
+    if (image.nt->OptionalHeader.SizeOfImage < 0x147168C ||
+        std::memcmp(image.base + confirmRva, confirm, sizeof confirm) != 0) return false;
+
+    const struct Call { DWORD site, target; uintptr_t hook; } callsToPatch[] = {
+        {0x4AAA39, 0x4E1C60, reinterpret_cast<uintptr_t>(&setupFieldCommands)},
+        {0x4E1FA9, 0x4DDF80, reinterpret_cast<uintptr_t>(&fieldCommandLabel)},
+        {0x4E23EC, 0x4DDF80, reinterpret_cast<uintptr_t>(&fieldCommandLabel)},
+        {0x4E0563, 0x4DDF60, reinterpret_cast<uintptr_t>(&fieldCommandHelp)},
+        {0x4E05B1, 0x4DDF60, reinterpret_cast<uintptr_t>(&fieldCommandHelp)},
+        {0x420C51, 0x41FF80, reinterpret_cast<uintptr_t>(&tickFieldLoad)},
+    };
+    for (const auto& call : callsToPatch) {
+        const BYTE* site = image.base + call.site;
+        DWORD displacement;
+        std::memcpy(&displacement, site + 1, sizeof displacement);
+        if (*site != 0xE8 || call.site + 5 + displacement != call.target) return false;
+    }
+    const auto at = [&image](DWORD rva) { return image.base + rva; };
+    setupCommands = reinterpret_cast<SetUpCommands>(at(0x4E1C60));
+    stockCommandLabel = reinterpret_cast<MenuText>(at(0x4DDF80));
+    stockCommandHelp = reinterpret_cast<MenuText>(at(0x4DDF60));
+    stockSaveTick = reinterpret_cast<NativeVoid>(at(0x41FF80));
+    textLanguage = reinterpret_cast<NativeInt>(at(0x2410E0));
+    openSavePicker = reinterpret_cast<NativeVoid>(at(0x248760));
+    closeSavePicker = reinterpret_cast<NativeVoid>(at(0x248530));
+    savePickerCanceled = reinterpret_cast<NativeInt>(at(0x248060));
+    setSaveUiMode = reinterpret_cast<NativeSet>(at(0x2486E0));
+    clearMenuInput = reinterpret_cast<NativeVoid>(at(0x230C30));
+    commands = reinterpret_cast<FieldCommand*>(at(0x1471568));
+    commandCount = reinterpret_cast<int*>(at(0x1471688));
+    menuActive = reinterpret_cast<const int*>(at(0xF40824));
+    paused = reinterpret_cast<const int*>(at(0xF40828));
+    screenRequest = reinterpret_cast<const int*>(at(0xEFBC38));
+    mapChanging = reinterpret_cast<const int*>(at(0xF3084C));
+    battleState = at(0xD2A8E0);
+    saveUiMode = reinterpret_cast<const int*>(at(0x8CB994));
+    saveUiResult = reinterpret_cast<const int*>(at(0x8CB998));
+    afterCommandCompare = at(0x4E03F7);
+    stockCommandSix = at(0x4E03ED);
+
+    if (!installJump(image, confirmRva, confirm, sizeof confirm, reinterpret_cast<uintptr_t>(&confirmFieldCommand)))
+        return false;
+    for (const auto& call : callsToPatch) {
+        BYTE* site = at(call.site);
+        const auto expected = static_cast<LONG>(call.target - call.site - 5);
+        const auto replacement = static_cast<LONG>(call.hook - reinterpret_cast<uintptr_t>(site + 5));
+        if (!replaceDword(reinterpret_cast<volatile LONG*>(site + 1), expected, replacement, PAGE_EXECUTE_READWRITE))
+            return false;
+    }
+    fieldLoadInstalled = true;
+    return true;
+}
+
 volatile LONG movieVolume = 50;
 alignas(8) volatile LONG64 moviePcmScaleBits = 0;
 bool movieVolumeInstalled = false;
@@ -373,6 +546,18 @@ int movieVolumeSetting(int value)
 
 #ifdef FFX_RUNTIME_FIXES_TEST
 unsigned calls = 0;
+int fieldLoadTestCalls = 0, fieldLoadTestCancel = 0, fieldLoadTestLanguage = 1;
+void __cdecl fieldLoadTestTick() { ++fieldLoadTestCalls; }
+void __cdecl fieldLoadTestOpen() { fieldLoadTestCalls += 10; }
+void __cdecl fieldLoadTestClose() { fieldLoadTestCalls += 100; }
+void __cdecl fieldLoadTestInput() { fieldLoadTestCalls += 1000; }
+void __cdecl fieldLoadTestMode(int mode) { *const_cast<int*>(saveUiMode) = mode; }
+int __cdecl fieldLoadTestCanceled() { return fieldLoadTestCancel; }
+int __cdecl fieldLoadTestReadLanguage() { return fieldLoadTestLanguage; }
+void __cdecl fieldLoadTestSetup(int, int) {
+    commands[0] = {8, 1, 0};
+    *commandCount = 1;
+}
 int saveListTestSelection = -1;
 int __cdecl saveListTestOriginal(int input) { return input + 10; }
 void __cdecl saveListTestRefresh(int index) { saveListTestSelection = index; }
@@ -406,7 +591,8 @@ int wmain(int argc, wchar_t** argv)
     if (!image.base || !registerClassImport(image) || !installBattleCueGuard(image) ||
         installBattleCueGuard(image) || !installMovieVolume(image) || installMovieVolume(image) ||
         installBattleStateGuards(image) != 3 || installBattleStateGuards(image) != 0 ||
-        installSaveMenuWrap(image) != 3 || installSaveMenuWrap(image) != 0) return 2;
+        installSaveMenuWrap(image) != 3 || installSaveMenuWrap(image) != 0 ||
+        !installFieldLoad(image) || installFieldLoad(image)) return 2;
     battleLightGuard(); // The data-only executable has no live light table.
     FreeLibrary(game);
 
@@ -469,7 +655,54 @@ int wmain(int argc, wchar_t** argv)
         navigateSaveList(1) != 11 || navigateSaveList(2) != 1 || row != 0) return 13;
     count = 1;
     if (navigateSaveList(1) != 11 || navigateSaveList(2) != 12) return 14;
-    std::puts("FFX signatures, startup window, battle safety guards, save menu wrap, and persistent FMV gain passed.");
+    FieldCommand fieldCommands[32]{};
+    int rows = 0, menu = 1, pause = 0, screen = -1, map = 0, mode = 0, result = 0;
+    BYTE battle = 0;
+    commands = fieldCommands;
+    commandCount = &rows;
+    menuActive = &menu;
+    paused = &pause;
+    screenRequest = &screen;
+    mapChanging = &map;
+    saveUiMode = &mode;
+    saveUiResult = &result;
+    battleState = &battle;
+    setupCommands = fieldLoadTestSetup;
+    textLanguage = fieldLoadTestReadLanguage;
+    setupFieldCommands(0, 1);
+    if (rows != 2 || fieldCommands[0].id != 8 || fieldCommands[1].id != loadCommand ||
+        fieldCommands[1].enabled != 1 || fieldCommandLabel(loadCommand) != loadCommandLabel) return 15;
+    setupFieldCommands(0, 10);
+    if (rows != 1) return 16;
+    fieldLoadTestLanguage = 0;
+    setupFieldCommands(0, 1);
+    if (rows != 1) return 17;
+    stockSaveTick = fieldLoadTestTick;
+    openSavePicker = fieldLoadTestOpen;
+    closeSavePicker = fieldLoadTestClose;
+    clearMenuInput = fieldLoadTestInput;
+    setSaveUiMode = fieldLoadTestMode;
+    savePickerCanceled = fieldLoadTestCanceled;
+    fieldLoadRequest = 240;
+    tickFieldLoad();
+    if (mode != 0 || fieldLoadTestCalls != 1 || !fieldLoadRequest) return 18;
+    menu = 0;
+    tickFieldLoad();
+    if (mode != 2 || fieldLoadTestCalls != 1011 || !fieldLoadOpen || fieldLoadRequest) return 19;
+    fieldLoadTestCancel = 1;
+    tickFieldLoad();
+    if (mode != 0 || fieldLoadTestCalls != 2111 || fieldLoadOpen) return 20;
+    fieldLoadRequest = 240;
+    tickFieldLoad();
+    mode = 3;
+    tickFieldLoad();
+    if (mode != 3 || fieldLoadTestCalls != 3122 || fieldLoadOpen) return 21;
+    mode = 0;
+    fieldLoadRequest = 240;
+    battle = 1;
+    tickFieldLoad();
+    if (mode != 0 || fieldLoadRequest || fieldLoadTestCalls != 3123) return 22;
+    std::puts("FFX signatures, battle safety, menu navigation, field load, and FMV gain passed.");
     return 0;
 }
 #else
@@ -483,7 +716,7 @@ extern "C" __declspec(dllexport) const char* FF10HgetName()
     return "FFX Runtime Fixes (inactive)";
 }
 
-extern "C" __declspec(dllexport) ModuleVersion FF10HgetVer() { return {0, 4, 0}; }
+extern "C" __declspec(dllexport) ModuleVersion FF10HgetVer() { return {0, 5, 0}; }
 
 extern "C" __declspec(dllexport) int __cdecl FFXGetSetFmvVolume(int value)
 {
@@ -507,6 +740,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID)
         guardedCue = installBattleCueGuard(image);
         battleGuards = installBattleStateGuards(image);
         installSaveMenuWrap(image);
+        installFieldLoad(image);
         constexpr wchar_t suffix[] = L"modules\\config\\FFXRuntimeFixes.ini";
         const size_t directoryLength = length - 7; // includes the backslash before FFX.exe
         if (directoryLength + std::size(suffix) <= MAX_PATH) {

@@ -70,6 +70,8 @@ Copy `build/FFXRuntimeFixes.dll` into the game's `modules` folder to enable thes
 
 Press up on the first entry to jump to the last entry, or down on the last entry to return to the first.
 
+With English game text, **Load Game** appears at the bottom of the Triangle menu. It opens the native save picker. Canceling returns to the current field.
+
 ### FMV Volume
 
 Install the [FFX-60fps fork](https://github.com/jshethbright/FFX-60fps) with its Config menu enabled. Open the in-game **Config** menu, scroll to **FMV Volume**, and use left or right to adjust the slider. The menu entry uses English text and appears with the Western text languages.
