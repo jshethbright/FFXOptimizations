@@ -250,6 +250,71 @@ unsigned installBattleStateGuards(const Image& image)
     return installed;
 }
 
+using SaveNavigation = int(__cdecl*)(int);
+using SetSaveSelection = void(__cdecl*)(int);
+SaveNavigation saveNavigationOriginal = nullptr;
+SetSaveSelection setSaveSelection = nullptr;
+int* saveListStart = nullptr;
+int* saveListRow = nullptr;
+const int* saveListCount = nullptr;
+
+int __cdecl navigateSaveList(int input)
+{
+    constexpr int visibleRows = 5;
+    const int count = *saveListCount;
+    const int start = *saveListStart;
+    const int row = *saveListRow;
+    if (count > 1 && start >= 0 && row >= 0 && row < visibleRows &&
+        start <= count - 1 - row) {
+        if (input == 1 && start == 0 && row == 0) {
+            *saveListRow = count < visibleRows ? count - 1 : visibleRows - 1;
+            *saveListStart = count - 1 - *saveListRow;
+            setSaveSelection(count - 1);
+            return 1;
+        }
+        if (input == 2 && start + row == count - 1) {
+            *saveListRow = 0;
+            *saveListStart = 0;
+            setSaveSelection(0);
+            return 1;
+        }
+    }
+    return saveNavigationOriginal(input);
+}
+
+unsigned installSaveMenuWrap(const Image& image)
+{
+    constexpr DWORD menuCalls[] = {0x2EFE29, 0x2F0149, 0x2F06E9};
+    constexpr DWORD navRva = 0x2EF630, selectionRva = 0x302CD0;
+    constexpr DWORD startRva = 0x8E72EC, rowRva = 0x8E72F0, countRva = 0x8E72F8;
+    constexpr BYTE navBytes[] = {0x55,0x8B,0xEC,0x8B,0x45,0x08,0x83,0xF8,0x01,0x75,0x34};
+    constexpr BYTE selectBytes[] = {0x55,0x8B,0xEC,0xFF,0x75,0x08,0x68};
+    constexpr BYTE beforeCall[] = {0x8B,0xF0,0x56,0xE8};
+    constexpr BYTE afterCall[] = {0x83,0xC4,0x04,0x85,0xC0};
+    if (image.nt->OptionalHeader.SizeOfImage < countRva + sizeof(int) ||
+        std::memcmp(image.base + navRva, navBytes, sizeof navBytes) != 0 ||
+        std::memcmp(image.base + selectionRva, selectBytes, sizeof selectBytes) != 0) return 0;
+
+    saveNavigationOriginal = reinterpret_cast<SaveNavigation>(image.base + navRva);
+    setSaveSelection = reinterpret_cast<SetSaveSelection>(image.base + selectionRva);
+    saveListStart = reinterpret_cast<int*>(image.base + startRva);
+    saveListRow = reinterpret_cast<int*>(image.base + rowRva);
+    saveListCount = reinterpret_cast<const int*>(image.base + countRva);
+
+    unsigned installed = 0;
+    for (DWORD rva : menuCalls) {
+        BYTE* call = image.base + rva;
+        if (std::memcmp(call - 3, beforeCall, sizeof beforeCall) != 0 ||
+            std::memcmp(call + 5, afterCall, sizeof afterCall) != 0) continue;
+        const auto expected = static_cast<LONG>(navRva - rva - 5);
+        const auto replacement = static_cast<LONG>(reinterpret_cast<uintptr_t>(&navigateSaveList) -
+                                                    reinterpret_cast<uintptr_t>(call + 5));
+        installed += replaceDword(reinterpret_cast<volatile LONG*>(call + 1), expected,
+                                  replacement, PAGE_EXECUTE_READWRITE);
+    }
+    return installed;
+}
+
 volatile LONG movieVolume = 50;
 alignas(8) volatile LONG64 moviePcmScaleBits = 0;
 bool movieVolumeInstalled = false;
@@ -308,6 +373,9 @@ int movieVolumeSetting(int value)
 
 #ifdef FFX_RUNTIME_FIXES_TEST
 unsigned calls = 0;
+int saveListTestSelection = -1;
+int __cdecl saveListTestOriginal(int input) { return input + 10; }
+void __cdecl saveListTestRefresh(int index) { saveListTestSelection = index; }
 int cueId = 0, cueFlags = -1;
 double moviePcmScale()
 {
@@ -337,7 +405,8 @@ int wmain(int argc, wchar_t** argv)
     const auto image = x86Image(game);
     if (!image.base || !registerClassImport(image) || !installBattleCueGuard(image) ||
         installBattleCueGuard(image) || !installMovieVolume(image) || installMovieVolume(image) ||
-        installBattleStateGuards(image) != 3 || installBattleStateGuards(image) != 0) return 2;
+        installBattleStateGuards(image) != 3 || installBattleStateGuards(image) != 0 ||
+        installSaveMenuWrap(image) != 3 || installSaveMenuWrap(image) != 0) return 2;
     battleLightGuard(); // The data-only executable has no live light table.
     FreeLibrary(game);
 
@@ -386,7 +455,21 @@ int wmain(int argc, wchar_t** argv)
         moviePcmScale() == 65534.0 && movieVolumeSetting(0) == 0 && moviePcmScale() == 0.0;
     DeleteFileW(runtimeIni);
     if (!volumePassed) return 11;
-    std::puts("FFX signatures, startup window, battle safety guards, and persistent FMV gain passed.");
+    int start = 0, row = 0, count = 100;
+    saveListStart = &start;
+    saveListRow = &row;
+    saveListCount = &count;
+    saveNavigationOriginal = saveListTestOriginal;
+    setSaveSelection = saveListTestRefresh;
+    if (navigateSaveList(1) != 1 || start != 95 || row != 4 || saveListTestSelection != 99 ||
+        navigateSaveList(2) != 1 || start != 0 || row != 0 || saveListTestSelection != 0 ||
+        navigateSaveList(5) != 15) return 12;
+    count = 3;
+    if (navigateSaveList(1) != 1 || start != 0 || row != 2 || saveListTestSelection != 2 ||
+        navigateSaveList(1) != 11 || navigateSaveList(2) != 1 || row != 0) return 13;
+    count = 1;
+    if (navigateSaveList(1) != 11 || navigateSaveList(2) != 12) return 14;
+    std::puts("FFX signatures, startup window, battle safety guards, save menu wrap, and persistent FMV gain passed.");
     return 0;
 }
 #else
@@ -400,7 +483,7 @@ extern "C" __declspec(dllexport) const char* FF10HgetName()
     return "FFX Runtime Fixes (inactive)";
 }
 
-extern "C" __declspec(dllexport) ModuleVersion FF10HgetVer() { return {0, 3, 0}; }
+extern "C" __declspec(dllexport) ModuleVersion FF10HgetVer() { return {0, 4, 0}; }
 
 extern "C" __declspec(dllexport) int __cdecl FFXGetSetFmvVolume(int value)
 {
@@ -423,6 +506,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID)
         blackWindow = installBlackWindow(image);
         guardedCue = installBattleCueGuard(image);
         battleGuards = installBattleStateGuards(image);
+        installSaveMenuWrap(image);
         constexpr wchar_t suffix[] = L"modules\\config\\FFXRuntimeFixes.ini";
         const size_t directoryLength = length - 7; // includes the backslash before FFX.exe
         if (directoryLength + std::size(suffix) <= MAX_PATH) {

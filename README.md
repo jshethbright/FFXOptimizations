@@ -66,6 +66,10 @@ Copy `build/FFXRuntimeFixes.dll` into the game's `modules` folder to enable thes
 - The optional battle sound cue reader skips inaccessible records and forwards valid sound IDs to the game's audio engine. This fix works independently of the FPS mod and checks the expected instructions before patching.
 - Battle safety guards keep the game from dereferencing a missing particle group table, a null allocator link, or an unavailable battle light entry. If the data is missing, the engine skips that operation. These checks also work with the FPS mod. Its separate replay and particle-pool fixes handle additional timing and recovery cases.
 
+### Save and load menu
+
+Press up on the first entry to jump to the last entry, or down on the last entry to return to the first.
+
 ### FMV Volume
 
 Install the [FFX-60fps fork](https://github.com/jshethbright/FFX-60fps) with its Config menu enabled. Open the in-game **Config** menu, scroll to **FMV Volume**, and use left or right to adjust the slider. The menu entry uses English text and appears with the Western text languages.
